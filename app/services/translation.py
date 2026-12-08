@@ -303,6 +303,31 @@ _NATURAL_SILAGE_RENDERINGS = re.compile(
 )
 _NATURAL_SILAGE_PINNED = "નેચરલ સાઇલેજ"
 
+# ── FodderInfo's address, chat only (AMUL-129, AMUL-132) ──────────────────────
+# The agent names FodderInfo in English, and the translator glosses the brand in
+# brackets with an address it makes up: ફોડરઇન્ફો (https://fodderinfo.com), or
+# (https://fodderinfo.in), or the brand again, ફોડરઇન્ફો (ફોડરઇન્ફો). Prod
+# stream_translation output, 2026-11-30 to 12-07; the agent's English had no
+# address at all. The site is fodderinfo.amul.in, so any fodderinfo host becomes
+# that one, in every target language, and the bracketed self-gloss becomes the
+# address. The host rule rewrites the whole host, so a host cut by a chunk boundary
+# (fodderinfo.co|m) is rewritten again, whole, when the rest arrives inside the
+# holdback, and a listing link on the real host keeps its path. Voice never reads
+# an address out, so its stream is not held back for this.
+_FODDERINFO_EN = re.compile(r"fodder\s?info")
+_FODDERINFO_URL = "https://fodderinfo.amul.in"
+_FODDERINFO_HOST = (
+    _FODDERINFO_EN,
+    re.compile(r"(?:https?://)?(?:www\.)?fodderinfo(?:\.[a-z0-9-]+)+", re.IGNORECASE),
+    _FODDERINFO_URL,
+)
+_FODDERINFO_GU = r"ફ[ોૉ](?:ર્)?ડર\s?ઇન્ફો"
+_FODDERINFO_GU_SELF_GLOSS = (
+    _FODDERINFO_EN,
+    re.compile(rf"{_FODDERINFO_GU}\s*\(\s*(?:{_FODDERINFO_GU}|fodder\s?info)\s*\)", re.IGNORECASE),
+    f"ફોડરઇન્ફો ({_FODDERINFO_URL})",
+)
+
 # ── The brand, chat only ──────────────────────────────────────────────────────
 # Chat answers spell Amul અમુલ in about 4 of 10 Gujarati mentions (અમુલ પાવર ડેન,
 # અમુલ મિલ્ક-ઓ-ગોલ્ડ) and Bengali sometimes অমূল; the product spells it અમૂલ / আমুল.
@@ -311,8 +336,18 @@ _NATURAL_SILAGE_PINNED = "નેચરલ સાઇલેજ"
 # অমূলক (baseless) are real words, so only the bare name or its genitive ের changes.
 _AMUL_EN = re.compile(r"\bamul\b")
 _CHAT_ONLY_PROTECTED_OUTPUT = {
-    "gu": [(_AMUL_EN, re.compile(r"અમુલ(?!ભાઈ)"), "અમૂલ")],
-    "bn": [(_AMUL_EN, re.compile(r"(?:অমূল|অমুল|আমূল|আমিউল)(?=ের|[^ঀ-৿]|$)"), "আমুল")],
+    "gu": [
+        (_AMUL_EN, re.compile(r"અમુલ(?!ભાઈ)"), "અમૂલ"),
+        _FODDERINFO_GU_SELF_GLOSS,
+        _FODDERINFO_HOST,
+    ],
+    "bn": [
+        (_AMUL_EN, re.compile(r"(?:অমূল|অমুল|আমূল|আমিউল)(?=ের|[^ঀ-৿]|$)"), "আমুল"),
+        _FODDERINFO_HOST,
+    ],
+    "hi": [_FODDERINFO_HOST],
+    "mr": [_FODDERINFO_HOST],
+    "pa": [_FODDERINFO_HOST],
 }
 
 _PROTECTED_OUTPUT = {
