@@ -122,8 +122,14 @@ TELEPHONY_TERMINATE_CALL_TOKEN = {
 
 
 def _has_meaningful_history(history) -> bool:
-    """Return True when the session already contains non-trivial conversation."""
-    for msg in reversed(history or []):
+    """Return True when the session already contains non-trivial conversation.
+
+    An STT signal ("no audio", "unclear speech") is not conversation, and neither is
+    the "please repeat" that answers it. Counting that reply kept the greeting,
+    identity and fragment fast paths off for the rest of the call (#386).
+    """
+    answers_signal = False  # the text after a signal, until the caller speaks again
+    for msg in history or []:
         for part in getattr(msg, "parts", []) or []:
             content = getattr(part, "content", None)
             if not isinstance(content, str):
@@ -131,7 +137,10 @@ def _has_meaningful_history(history) -> bool:
             text = content.strip()
             if not text:
                 continue
-            if detect_stt_signal(text) is not None:
+            is_signal = detect_stt_signal(text) is not None
+            if getattr(part, "part_kind", "") == "user-prompt":
+                answers_signal = is_signal
+            if is_signal or answers_signal:
                 continue
             return True
     return False

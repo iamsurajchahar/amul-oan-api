@@ -194,6 +194,29 @@ def test_stt_only_history_not_treated_as_meaningful():
     assert vc._has_meaningful_history(history) is False
 
 
+# What the STT classifier writes: the marker, and the "please repeat" that answered it.
+_STT_EXCHANGES = [
+    _exchange("[stt:no-audio]", _FRAGMENT_EN),
+    _exchange("[stt:unclear-speech]", _FRAGMENT_EN),
+    _exchange("*No audio/User is speaking softly*", _FRAGMENT_EN),
+    [*_exchange("[stt:no-audio]", _FRAGMENT_EN), *_exchange("[stt:unclear-speech]", _FRAGMENT_EN)],
+]
+
+
+@pytest.mark.parametrize("history", _STT_EXCHANGES)
+def test_the_reply_to_an_stt_signal_is_not_conversation(history):
+    """#386: the "please repeat" counted, so the fast paths stayed off for the call."""
+    assert vc._has_meaningful_history(history) is False
+
+
+@pytest.mark.parametrize("history", [
+    [*_exchange("[stt:no-audio]", _FRAGMENT_EN), *_exchange("મારી ગાયને તાવ છે", "Please call a vet.")],
+    [*_exchange("મારી ગાયને તાવ છે", "Please call a vet."), *_exchange("[stt:no-audio]", _FRAGMENT_EN)],
+])
+def test_a_real_exchange_around_an_stt_signal_is_still_conversation(history):
+    assert vc._has_meaningful_history(history) is True
+
+
 # ── the chain ──────────────────────────────────────────────────────────────
 
 
@@ -338,6 +361,18 @@ def test_greeting_after_only_stt_noise_still_greets():
     history = [ModelRequest(parts=[UserPromptPart(content="*No audio/User is speaking softly*")])]
 
     assert _answer(_turn("hello", history=history)).label == "greeting_fast_path"
+
+
+@pytest.mark.parametrize("query, label", [
+    ("હલો", "greeting_fast_path"),
+    ("તમે કોણ છો", "identity_fast_path"),
+    ("ઓ", "fragment_fast_path"),
+])
+def test_the_fast_paths_still_answer_after_a_please_repeat(query, label):
+    """#386: after "I can't hear you", a "હલો" went to the full agent for the rest of the call."""
+    history = _exchange("[stt:no-audio]", _FRAGMENT_EN)
+
+    assert _answer(_turn(query, history=history)).label == label
 
 
 def test_greeting_without_call_details_still_greets():
