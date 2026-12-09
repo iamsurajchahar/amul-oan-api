@@ -112,9 +112,20 @@ def test_post_translation_is_one_span_under_the_root_for_the_whole_answer(monkey
     (step,) = client.steps("post_translation")
     assert (step.parent, step.sent["as_type"]) == ("turn", "span")
     assert step.sent["input"] == "Give clean water daily. Twice a day."
-    # Two batches, each translated as the stubbed stream echoes it.
-    assert step.sent["output"] == "[Give clean water daily. ][Twice a day.]" == client.io["output"]
+    # Two batches, each translated as the stubbed stream echoes it, with the space the
+    # sink puts between them.
+    assert step.sent["output"] == "[Give clean water daily. ] [Twice a day.]" == client.io["output"]
     assert step.ended == 1 and "level" not in step.sent
+
+
+def test_post_translation_output_keeps_the_line_break_before_a_list_item(monkeypatch):
+    """The line break the sink restores before a list item is in the step's output too,
+    so the step's output is what the farmer got."""
+    client = _recorded_turn(monkeypatch, answer="Give clean water daily to the cows.\n* Twice a day.")
+
+    (step,) = client.steps("post_translation")
+    assert step.sent["output"] == "[Give clean water daily to the cows.]\n[\n* Twice a day.]"
+    assert step.sent["output"] == client.io["output"]
 
 
 def test_a_batch_that_fails_translation_marks_the_step_an_error_and_goes_out_in_english(monkeypatch):
