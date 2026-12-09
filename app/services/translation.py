@@ -314,12 +314,17 @@ _NATURAL_SILAGE_PINNED = "નેચરલ સાઇલેજ"
 # (fodderinfo.co|m) is rewritten again, whole, when the rest arrives inside the
 # holdback, and a listing link on the real host keeps its path. Voice never reads
 # an address out, so its stream is not held back for this.
+#
+# Only the host is rewritten; the scheme stays as written. The stream sends all but
+# the last 80 characters, so a cut inside "https://" leaves a bare host in the
+# buffer: a rule that also wrote the scheme added it again on every cut, giving
+# https://https://fodderinfo.amul.in (review of #702).
 _FODDERINFO_EN = re.compile(r"fodder\s?info")
 _FODDERINFO_URL = "https://fodderinfo.amul.in"
 _FODDERINFO_HOST = (
     _FODDERINFO_EN,
-    re.compile(r"(?:https?://)?(?:www\.)?fodderinfo(?:\.[a-z0-9-]+)+", re.IGNORECASE),
-    _FODDERINFO_URL,
+    re.compile(r"(?:www\.)?fodderinfo(?:\.[a-z0-9-]+)+", re.IGNORECASE),
+    "fodderinfo.amul.in",
 )
 _FODDERINFO_GU = r"ફ[ોૉ](?:ર્)?ડર\s?ઇન્ફો"
 _FODDERINFO_GU_SELF_GLOSS = (

@@ -54,9 +54,9 @@ def _fix(raw: str, src: str = EN_NO_LISTINGS, lang: str = "gu") -> str:
         "મને ફોડરઇન્ફો (ફોર્ડરઇન્ફો) ડેટાબેઝમાં તે સ્થાન મળ્યું નહીં.",
         "મને ફોડરઇન્ફો (https://fodderinfo.amul.in) ડેટાબેઝમાં તે સ્થાન મળ્યું નહીં.",
     ),
-    # Other hosts and spellings.
-    ("ફોડરઇન્ફો (www.fodderinfo.co.in) પર", "ફોડરઇન્ફો (https://fodderinfo.amul.in) પર"),
-    ("ફોડરઇન્ફો (http://FodderInfo.com) પર", "ફોડરઇન્ફો (https://fodderinfo.amul.in) પર"),
+    # Other hosts and spellings. Only the host is rewritten; the scheme stays as written.
+    ("ફોડરઇન્ફો (www.fodderinfo.co.in) પર", "ફોડરઇન્ફો (fodderinfo.amul.in) પર"),
+    ("ફોડરઇન્ફો (http://FodderInfo.com) પર", "ફોડરઇન્ફો (http://fodderinfo.amul.in) પર"),
 ], ids=["dot-com", "dot-in", "self-gloss", "misspelt-self-gloss", "www-co-in", "http-mixed-case"])
 def test_made_up_address_becomes_the_real_one(raw, fixed):
     assert _fix(raw) == fixed
@@ -129,6 +129,30 @@ async def _stream(chunks, src=EN_NO_LISTINGS, lang="gu") -> str:
         "split-listing-link", "split-self-gloss", "past-the-holdback"])
 async def test_fix_survives_a_chunk_boundary(chunks, said):
     assert await _stream(chunks) == said
+
+
+LONG_TAIL = " પર તમારા તાલુકામાં યાદી નથી. વધુ માહિતી માટે તમારી દૂધ મંડળી અથવા ડેરીનો સંપર્ક કરો."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https://fodderinfo.amul.in",
+    "https://fodderinfo.amul.in/listing/250",
+    "https://fodderinfo.com",
+    "ફોડરઇન્ફો (ફોડરઇન્ફો)",
+], ids=["real-host", "listing-link", "made-up-host", "self-gloss"])
+@pytest.mark.parametrize("lead", [0, 9, 40], ids=["at-start", "near-start", "mid"])
+async def test_a_long_reply_streamed_in_small_chunks_has_one_scheme(url, lead):
+    """Review of #702: the stream sends all but the last 80 characters, so in a reply
+    longer than that the cut passes through the address. A host rule that also wrote
+    the scheme added it again on each cut inside "https://": with 5-character chunks
+    a reply came out as https://https://fodderinfo.amul.in."""
+    text = ("આ નંબર પર ફોન કરો. " * 3)[:lead] + url + LONG_TAIL
+    whole = _fix(text)
+    assert whole.count("https://") == 1
+    for size in range(1, 61):
+        chunks = [text[i:i + size] for i in range(0, len(text), size)]
+        assert await _stream(chunks) == whole, size
 
 
 def _chat_prompt(interactive: bool) -> str:
