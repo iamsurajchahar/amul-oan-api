@@ -721,6 +721,16 @@ class Settings(BaseSettings):
     heat_alert_call_delay_seconds: int = int(os.getenv("HEAT_ALERT_CALL_DELAY_SECONDS", "600"))
     # Test phase: comma-separated 10-digit numbers; when set, nobody else is rung.
     heat_alert_call_only_numbers: str = os.getenv("HEAT_ALERT_CALL_ONLY_NUMBERS", "")
+    # Calving reminder calls (app/services/calving_call.py). Comma-separated Amul
+    # union codes; unset: no calls. The cap is per union per day, retries included.
+    calving_call_union_codes: str = os.getenv("CALVING_CALL_UNION_CODES", "")
+    calving_call_daily_cap: int = int(os.getenv("CALVING_CALL_DAILY_CAP", "100"))
+    # Calls in progress at once, so outbound never holds more of Raya's lines.
+    calving_call_max_concurrent: int = int(os.getenv("CALVING_CALL_MAX_CONCURRENT", "5"))
+    # Test phase: comma-separated 10-digit numbers; when set, only these farmers are queued.
+    calving_call_only_numbers: str = os.getenv("CALVING_CALL_ONLY_NUMBERS", "")
+    # Unset: the heat-alert agent, which speaks the script it is given.
+    raya_calving_call_agent_id: Optional[str] = os.getenv("RAYA_CALVING_CALL_AGENT_ID")
 
     # ── Test cases (/api/test-cases/) ────────────────────────────────────────
     # Dev only: the routes are mounted only when this is on, and the UI's

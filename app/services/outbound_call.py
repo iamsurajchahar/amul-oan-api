@@ -90,6 +90,20 @@ async def initiate_call(
     return str(data["uuid"])
 
 
+async def call_outcome(call_uuid: str) -> str | None:
+    """Pending, Completed (answered) or Failure (not answered or not dialled); None if unknown."""
+    api_key = (settings.raya_outbound_call_api_key or "").strip()
+    try:
+        async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                f"{settings.raya_outbound_call_api_url.rstrip('/')}/{call_uuid}", headers={"X-API-Key": api_key}
+            )
+        outcome = response.json().get("outcome") if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    return outcome if outcome in ("Pending", "Completed", "Failure") else None
+
+
 def after_quiet_hours(at: datetime) -> datetime:
     """``at``, or the end of quiet hours if it falls inside them."""
     local = at.astimezone(IST)

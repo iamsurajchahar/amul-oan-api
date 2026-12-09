@@ -56,7 +56,8 @@ class Surface(str, Enum):
 
 @dataclass(frozen=True)
 class HeatAlertCall:
-    """The collar heat alert an outbound call was placed for (app/services/heat_alert_call.py)."""
+    """What an outbound call was placed for: a collar heat alert (app/services/heat_alert_call.py)
+    or a calving reminder (app/services/calving_call.py)."""
 
     event_id: str
     alert_id: str
@@ -69,6 +70,8 @@ class HeatAlertCall:
     script: str = ""
     #: "cow" or "buffalo" from the farmer's cached animal records; empty when not cached.
     species: str = ""
+    #: "heat_alert" or "calving": what Sarlaben rang about.
+    kind: str = "heat_alert"
 
 
 @dataclass(frozen=True)

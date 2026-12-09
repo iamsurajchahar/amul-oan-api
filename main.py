@@ -23,7 +23,7 @@ from app.tasks.webhook_cleanup_worker import (
     start_webhook_cleanup_worker,
     stop_webhook_cleanup_worker,
 )
-from app.services import heat_alert_call, outbound_call
+from app.services import calving_call, heat_alert_call, outbound_call
 
 # Configure observability (Langfuse + pydantic-ai instrumentation) before router
 # imports that pull in agents, tools, and voice/chat pipelines.
@@ -72,12 +72,14 @@ async def lifespan(app: FastAPI):
     await start_health_poller()
     await start_webhook_cleanup_worker()
     await heat_alert_call.recover()
+    await calving_call.start()
     from app import metrics as _metrics
     await _metrics.start_pool_sampler()
     yield
     # Shutdown
     await _metrics.stop_pool_sampler()
     await outbound_call.cancel_scheduled()
+    await calving_call.stop()
     await stop_webhook_cleanup_worker()
     await stop_health_poller()
     await stop_cattle_listings_refresher()

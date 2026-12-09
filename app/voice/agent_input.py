@@ -200,7 +200,7 @@ _BOOKED_CALL_CLOSING = {
 
 
 def _heat_alert_hint(call) -> str:
-    """This turn is the farmer's answer to Sarlaben's heat-alert call."""
+    """This turn is the farmer's answer to Sarlaben's heat-alert or calving reminder call."""
     account = (
         f"union {call.union_code}, society {call.society_code}, farmer code {call.farmer_code}"
         if call.union_code and call.society_code and call.farmer_code
@@ -213,16 +213,35 @@ def _heat_alert_hint(call) -> str:
         else "Ask whether the animal is a cow or a buffalo if they have not said, then call create_ai_call."
     )
     said = f" Sarlaben has already said, word for word: «{call.script}»." if call.script else ""
+    if call.kind == "calving":
+        opening = (
+            "- This is Sarlaben's outbound calving reminder call, not a call the farmer made. Their animal "
+            f"(animal number {call.animal_no or 'unknown'}) calved 45 or more days ago, so it is due for "
+            "artificial insemination (AI) again, and the farmer has just been asked whether to register an AI "
+            f"ticket for it.{said} The conversation continues from there: the current message is the farmer's "
+            "reply, and earlier replies are in the history.\n"
+        )
+        decline = (
+            "- If they decline or are unsure, or say the animal is already inseminated or pregnant: do not book; "
+            "thank them briefly, say they can book later by calling, and end the call.\n"
+        )
+    else:
+        opening = (
+            "- This is Sarlaben's outbound heat-alert call, not a call the farmer made. The digital "
+            f"collar on their animal (animal number {call.animal_no or 'unknown'}, tag {call.tag_no or 'unknown'}) "
+            "detected heat signs, and the farmer has just been asked whether to register an artificial "
+            f"insemination (AI) ticket for it.{said} The conversation continues from there: the current "
+            "message is the farmer's reply, and earlier replies are in the history.\n"
+        )
+        decline = (
+            "- If they decline or are unsure: thank them briefly, say they can book later through the "
+            "WhatsApp link or by calling, and end the call.\n"
+        )
     return (
-        "- This is Sarlaben's outbound heat-alert call, not a call the farmer made. The digital "
-        f"collar on their animal (animal number {call.animal_no or 'unknown'}, tag {call.tag_no or 'unknown'}) "
-        "detected heat signs, and the farmer has just been asked whether to register an artificial "
-        f"insemination (AI) ticket for it.{said} The conversation continues from there: the current "
-        "message is the farmer's reply, and earlier replies are in the history.\n"
-        f"- If they agree: run the AI booking flow for {account}. {species}\n"
-        "- If they decline or are unsure: thank them briefly, say they can book later through the "
-        "WhatsApp link or by calling, and end the call.\n"
-        "- Once the booking flow has started, each reply answers your last question. Never go back a "
+        opening
+        + f"- If they agree: run the AI booking flow for {account}. {species}\n"
+        + decline
+        + "- Once the booking flow has started, each reply answers your last question. Never go back a "
         "step: do not ask again for a species or a technician they have already given.\n"
         "- If a reply names no technician on the list, ask for the name again. Never pick one yourself: "
         "this call ends once the booking is made, so a wrong technician cannot be corrected.\n"

@@ -424,7 +424,7 @@ def _heat_alert_context(script: str, conversation: Optional[Sequence[tuple[str, 
     block = ""
     if last is None:
         block += (
-            "\nThis is Sarlaben's outbound heat-alert call: Sarlaben rang the farmer and opened with "
+            "\nThis is Sarlaben's outbound call: Sarlaben rang the farmer and opened with "
             f"«{script}»\nThe message is the farmer's answer to that offer to register an artificial "
             "insemination ticket.\n"
         )

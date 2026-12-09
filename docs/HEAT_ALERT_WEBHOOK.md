@@ -97,12 +97,46 @@ Retention:
 
 Env reference: the heat-alert block in `example.env`.
 
+## Calving reminder calls
+
+Not a webhook, but the same database and Raya account: `app/services/calving_call.py`
+rings farmers whose animal calved 45 to 60 days ago, to offer the AI booking again.
+Off unless `CALVING_CALL_UNION_CODES` is set (plus the Raya key, an agent id and
+`WEBHOOK_DB_URL`). One replica does the work, holding a Redis lease.
+
+- Once a day, between 10:00 and 17:00 IST, each listed union's
+  `GET <AMULPASHUDHAN_BASE_URL>/GetCalvingAnimals?unionCode=&minDays=45&maxDays=60`
+  (bearer `PASHUGPT_TOKEN`) is read and up to `CALVING_CALL_DAILY_CAP` (default 100,
+  next-day retries included) rows are added to `calving_calls`: one animal per mobile,
+  the most recent calvings first, no animal already called for the same calving, no
+  mobile rung in the last 7 days, no union barred from AI booking (Kutch). With
+  `CALVING_CALL_ONLY_NUMBERS` set, only those mobiles are queued or rung.
+- The queue is rung 10:00 to 17:00 IST, new calls at least 25 s apart (Raya allows one
+  per 20 s per key) and at most `CALVING_CALL_MAX_CONCURRENT` (default 5) in progress.
+  A pending ticket in `GetFarmerTicketSummary` skips the farmer. A row becomes
+  `dialling` before the dial, so it is never rung twice; a 429 or an unreachable Raya
+  puts it back in the queue and pauses dialling.
+- The agent (`RAYA_CALVING_CALL_AGENT_ID`, else `RAYA_HEAT_ALERT_AGENT_ID`) gets the
+  collar call's `agent_args`: `script` is Amul's text
+  (`assets/prompts/calving_call_script_gu.md`) with the species, the Pashu Aadhaar and
+  the days since calving.
+- The outcome is read from `GET <RAYA_OUTBOUND_CALL_API_URL>/<call uuid>`: `Failure`
+  (not answered) is tried once more the next day, then `unanswered`; `Completed` is
+  `answered`, with `call_booked` from the voice session's booking. A call with no
+  outcome after 20 minutes stops counting as in progress (`unknown`). Queued rows
+  whose day has passed become `expired`.
+- The voice side matches the call as for the collar call, and the agent hint says it
+  is a calving reminder: a farmer who says the animal is inseminated or pregnant is
+  not booked.
+- After 17:30 IST one log line per union (`event=calving_calls_day`) gives the day's
+  counts by status. Rows are never deleted.
+
 ## Deploy checklist
 
 1. Create a dedicated Postgres DB/user for webhook storage.
 2. Apply the schema migration before deploying the matching application code:
    - fresh database: `psql "$WEBHOOK_DSN" -f migrations/webhook/001_init.sql`
-   - existing database: apply `migrations/webhook/003_booking_url.sql`, `migrations/webhook/004_call_flags.sql`, `migrations/webhook/005_outbound_call.sql`, then `migrations/webhook/006_farmer_mobile.sql`
+   - existing database: apply `migrations/webhook/003_booking_url.sql`, `migrations/webhook/004_call_flags.sql`, `migrations/webhook/005_outbound_call.sql`, `migrations/webhook/006_farmer_mobile.sql`, then `migrations/webhook/007_calving_calls.sql`
 3. Set runtime env on this service:
    - `WEBHOOK_SHARED_TOKEN`
    - `WEBHOOK_DB_URL` (`postgresql+asyncpg://...`)
@@ -111,6 +145,7 @@ Env reference: the heat-alert block in `example.env`.
    - optional: `SARLABEN_WHATSAPP_TIMEOUT_SECONDS` (defaults to `15`)
    - optional: `WEBHOOK_DB_POOL_SIZE`, `WEBHOOK_RETENTION_HOURS`, `WEBHOOK_CLEANUP_INTERVAL_SECONDS`
    - outbound call: `RAYA_OUTBOUND_CALL_API_KEY`, `RAYA_HEAT_ALERT_AGENT_ID`; optional `RAYA_OUTBOUND_CALL_API_URL`, `HEAT_ALERT_CALL_DELAY_SECONDS`, `HEAT_ALERT_CALL_ONLY_NUMBERS`
+   - calving reminder calls (see below): `CALVING_CALL_UNION_CODES`; optional `CALVING_CALL_DAILY_CAP`, `CALVING_CALL_MAX_CONCURRENT`, `CALVING_CALL_ONLY_NUMBERS`, `RAYA_CALVING_CALL_AGENT_ID`
 4. Restart the API process and confirm startup log includes webhook cleanup worker start (or the "not started: WEBHOOK_DB_URL not configured" skip line).
 5. Smoke test:
    ```bash

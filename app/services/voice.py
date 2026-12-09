@@ -18,7 +18,7 @@ from fastapi import BackgroundTasks, Request
 from agents.tools.farmer import normalize_phone_to_mobile
 from app.config import settings
 from app.llm_core import runtime
-from app.services import heat_alert_call
+from app.services import calving_call, heat_alert_call
 from app.services.chat import _BackgroundTasksScheduler, run_turn
 from app.turn.types import (
     AgentActivityEmission,
@@ -114,10 +114,11 @@ async def stream_voice_message(
     call_type = _outbound.normalize_call_type(call_type)
     target = (target_lang or "gu").strip().lower()
     try:
-        heat_alert = await heat_alert_call.context_for_call(
-            session_id, normalize_phone_to_mobile(user_id or ""), call_type
+        mobile = normalize_phone_to_mobile(user_id or "")
+        heat_alert = await heat_alert_call.context_for_call(session_id, mobile, call_type) or (
+            await calving_call.context_for_call(session_id, mobile, call_type)
         )
-        # The heat-alert call has its own opening question; the milk-readout consent gate is not it.
+        # Sarlaben's calls have their own opening question; the milk-readout consent gate is not it.
         consent_turn = False if heat_alert else await _is_outbound_consent_turn(session_id, call_type, history)
         if consent_turn:
             logger.info(
