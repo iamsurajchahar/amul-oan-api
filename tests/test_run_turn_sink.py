@@ -294,3 +294,32 @@ def test_chat_sink_tells_each_translation_the_named_species(monkeypatch):
     asyncio.run(_collect(sink.stream(_english("Keep the calf warm."))))
 
     assert sent == ["camel"]
+
+
+def test_translated_sentence_batches_keep_the_space_between_them(monkeypatch):
+    """Each batch is translated on its own and the translator strips the English
+    batch's trailing space, so the sink restores it; a list item still gets its
+    line break instead."""
+
+    async def fake_translate(*, text, **_):
+        yield text.strip().upper()
+
+    async def english():
+        for part in (
+            "The first sentence has exactly six words. ",
+            "The second sentence also has six words. ",
+            "\n* A list item that has six words.",
+        ):
+            yield part
+
+    monkeypatch.setattr(chat_service, "translate_text_stream_fast", fake_translate)
+    out = []
+    streamed = asyncio.run(_collect(chat_service._stream_to_client(
+        english(), translate_to="gu", max_output_chars=None, execution=None, output_chunks=out,
+    )))
+
+    assert "".join(streamed) == (
+        "THE FIRST SENTENCE HAS EXACTLY SIX WORDS. THE SECOND SENTENCE ALSO HAS SIX WORDS."
+        "\n* A LIST ITEM THAT HAS SIX WORDS."
+    )
+    assert "".join(out) == "".join(streamed)
