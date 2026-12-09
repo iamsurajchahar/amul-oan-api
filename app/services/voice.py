@@ -24,6 +24,7 @@ from app.turn.types import (
     AgentActivityEmission,
     ArtifactEmission,
     Emission,
+    HeatAlertCall,
     SideChannelEmission,
     Surface,
     SurfaceProfile,
@@ -85,6 +86,18 @@ async def _is_outbound_consent_turn(session_id: str, call_type: str, history: li
     )
 
 
+async def _sarlaben_call(session_id: str, mobile: Optional[str], call_type: str) -> Optional[HeatAlertCall]:
+    """The collar or calving call this session answers: a call UUID match of either
+    kind first, then the mobile we rang. A farmer rung for both within hours is
+    matched to the call this session is, not to whichever kind is checked first."""
+    for rung in (None, mobile) if mobile else (None,):
+        for context_for_call in (heat_alert_call.context_for_call, calving_call.context_for_call):
+            call = await context_for_call(session_id, rung, call_type)
+            if call is not None:
+                return call
+    return None
+
+
 async def stream_voice_message(
     *,
     query: str,
@@ -114,10 +127,7 @@ async def stream_voice_message(
     call_type = _outbound.normalize_call_type(call_type)
     target = (target_lang or "gu").strip().lower()
     try:
-        mobile = normalize_phone_to_mobile(user_id or "")
-        heat_alert = await heat_alert_call.context_for_call(session_id, mobile, call_type) or (
-            await calving_call.context_for_call(session_id, mobile, call_type)
-        )
+        heat_alert = await _sarlaben_call(session_id, normalize_phone_to_mobile(user_id or ""), call_type)
         # Sarlaben's calls have their own opening question; the milk-readout consent gate is not it.
         consent_turn = False if heat_alert else await _is_outbound_consent_turn(session_id, call_type, history)
         if consent_turn:

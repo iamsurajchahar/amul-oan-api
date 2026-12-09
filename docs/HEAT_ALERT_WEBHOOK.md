@@ -111,23 +111,29 @@ Off unless `CALVING_CALL_UNION_CODES` is set (plus the Raya key, an agent id and
   the most recent calvings first, no animal already called for the same calving, no
   mobile rung in the last 7 days, no union barred from AI booking (Kutch). With
   `CALVING_CALL_ONLY_NUMBERS` set, only those mobiles are queued or rung.
-- The queue is rung 10:00 to 17:00 IST, new calls at least 25 s apart (Raya allows one
-  per 20 s per key) and at most `CALVING_CALL_MAX_CONCURRENT` (default 5) in progress.
-  A pending ticket in `GetFarmerTicketSummary` skips the farmer. A row becomes
-  `dialling` before the dial, so it is never rung twice; a 429 or an unreachable Raya
-  puts it back in the queue and pauses dialling.
+- The queue is rung 10:00 to 17:00 IST, checked again just before each dial, only for
+  unions still in `CALVING_CALL_UNION_CODES`. New calls start at least 25 s apart,
+  counted from the previous dial (Raya allows one per 20 s per key), with at most
+  `CALVING_CALL_MAX_CONCURRENT` (default 5) in progress. A pending ticket in
+  `GetFarmerTicketSummary` skips the farmer; when that check cannot answer, the call
+  goes back in the queue and dialling waits 5 minutes. A row becomes `dialling` before
+  the dial, so it is never rung twice; a 429 or an unreachable Raya puts it back in the
+  queue and pauses dialling.
 - The agent (`RAYA_CALVING_CALL_AGENT_ID`, else `RAYA_HEAT_ALERT_AGENT_ID`) gets the
   collar call's `agent_args`: `script` is Amul's text
   (`assets/prompts/calving_call_script_gu.md`) with the species, the Pashu Aadhaar and
   the days since calving.
 - The outcome is read from `GET <RAYA_OUTBOUND_CALL_API_URL>/<call uuid>`: `Failure`
   (not answered) is tried once more the next day, then `unanswered`; `Completed` is
-  `answered`, with `call_booked` from the voice session's booking. A call with no
-  outcome after 20 minutes stops counting as in progress (`unknown`). Queued rows
-  whose day has passed become `expired`.
-- The voice side matches the call as for the collar call, and the agent hint says it
-  is a calving reminder: a farmer who says the animal is inseminated or pregnant is
-  not booked.
+  `answered`, with `call_booked` from the voice session's booking. A call Raya calls
+  `Pending` keeps counting as in progress, up to 2 hours (then `unknown`, logged as
+  `event=calving_call_stuck`). With no outcome from Raya at all, it stops counting
+  after 20 minutes (`unknown`).
+- A queued call not rung on its day moves to the next day, until its calving is more
+  than 60 days old (`expired`).
+- The voice side matches the call as for the collar call, a call UUID of either kind
+  before a mobile, and the agent hint says it is a calving reminder: a farmer who says
+  the animal is inseminated or pregnant is not booked.
 - After 17:30 IST one log line per union (`event=calving_calls_day`) gives the day's
   counts by status. Rows are never deleted.
 

@@ -9,6 +9,7 @@ import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
+import httpx
 import pytest
 from sqlalchemy.dialects import postgresql
 
@@ -19,6 +20,7 @@ from app.config import settings
 from app.core import webhook_db
 from app.models.webhook import CalvingCall
 from app.services import calving_call as cc
+from app.services import voice as voice_service
 from app.services.outbound_call import OutboundCallError
 from app.turn.types import HeatAlertCall
 from app.voice import agent_input
@@ -114,7 +116,14 @@ def redis(monkeypatch):
     monkeypatch.setattr(settings, "webhook_db_url", "postgresql+asyncpg://fake/db")
     monkeypatch.setattr(cc, "redis_client", fake)
     monkeypatch.setattr(cc, "_paused_until", datetime.min.replace(tzinfo=timezone.utc))
+    monkeypatch.setattr(cc, "_now", lambda: NOW)
     return fake
+
+
+def _clock(monkeypatch, *times):
+    """cc._now gives these times in turn, then keeps the last."""
+    left = list(times)
+    monkeypatch.setattr(cc, "_now", lambda: left.pop(0) if len(left) > 1 else left[0])
 
 
 def _use(monkeypatch, db):
@@ -247,8 +256,18 @@ def test_calls_wait_for_the_gap_and_for_room_among_calls_in_progress(monkeypatch
 
         assert asyncio.run(cc._claim_next(NOW, TODAY)) is expected
 
-    assert "count(*) FILTER (WHERE" in db.sql[0]
+    assert "count(*) FILTER (WHERE" in db.sql[0] and "dialled_at >" not in db.sql[0]
     assert db.sql[1].startswith("UPDATE calving_calls SET status=") and "RETURNING" in db.sql[1]
+
+
+def test_a_union_taken_off_the_list_is_not_rung_from_the_queue(monkeypatch, redis):
+    monkeypatch.setattr(settings, "calving_call_union_codes", "2017")
+    db = _use(monkeypatch, _DB((None, 0), None))
+
+    assert asyncio.run(cc._claim_next(NOW, TODAY)) is None
+
+    assert "calving_calls.union_code IN" in db.sql[1]
+    assert ["2017"] in db.params[1].values()
 
 
 def _dial(monkeypatch, error=None, pending=False):
@@ -271,11 +290,11 @@ def _dial(monkeypatch, error=None, pending=False):
         return "call-uuid-1"
 
     monkeypatch.setattr(cc, "_claim_next", claim)
-    monkeypatch.setattr(cc, "_has_pending_ticket", ticket)
+    monkeypatch.setattr(cc, "_pending_ticket", ticket)
     monkeypatch.setattr(cc, "_species", species)
     monkeypatch.setattr(cc.outbound_call, "initiate_call", initiate)
     recorded = _recorder(monkeypatch)
-    asyncio.run(cc._dial_next(NOW, TODAY))
+    asyncio.run(cc._dial_next(TODAY))
     return row, placed, recorded.get(row.id), claims
 
 
@@ -287,7 +306,7 @@ def test_a_placed_call_carries_the_script_and_is_recorded(monkeypatch, redis):
     assert set(args) == {"script", "animal_no", "tag_no", "alert_id"} and "ગાય" in args["script"]
     assert recorded == {
         "status": "dialled", "outbound_call_uuid": "call-uuid-1", "attempts": 1, "species": "cow",
-        "outcome_checked_at": None, "call_error": None,
+        "dialled_at": NOW, "outcome_checked_at": None, "call_error": None,
     }
 
 
@@ -295,7 +314,8 @@ def test_a_rate_limited_call_goes_back_in_the_queue_and_dialling_pauses(monkeypa
     _, placed, recorded, claims = _dial(monkeypatch, OutboundCallError("rate_limited", retry_after=20))
 
     assert recorded == {"status": "queued", "call_error": "rate_limited"}
-    asyncio.run(cc._dial_next(NOW + timedelta(seconds=10), TODAY))
+    _clock(monkeypatch, NOW + timedelta(seconds=10))
+    asyncio.run(cc._dial_next(TODAY))
     assert len(claims) == 1
 
 
@@ -303,6 +323,53 @@ def test_a_call_that_may_have_been_placed_is_never_dialled_again(monkeypatch, re
     _, _, recorded, _ = _dial(monkeypatch, OutboundCallError("ReadTimeout", ambiguous=True))
 
     assert recorded["status"] == "failed" and recorded["call_error"] == "ReadTimeout"
+
+
+class _TicketSummary:
+    """Stands in for httpx.AsyncClient on GetFarmerTicketSummary."""
+
+    def __init__(self, status, body):
+        self.status, self.body = status, body
+
+    def __call__(self, **_kwargs):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url, params, headers):
+        return httpx.Response(self.status, json=self.body, request=httpx.Request("GET", url))
+
+
+@pytest.mark.parametrize(
+    "status, body, pending",
+    [(503, {}, None), (200, ["not", "a", "summary"], None), (200, {"pendingTickets": 0}, False),
+     (200, {"pendingTickets": 2}, True)],
+)
+def test_the_ticket_check_says_unknown_when_amul_pashudhan_cannot_answer(monkeypatch, status, body, pending):
+    monkeypatch.setattr(cc, "get_config_value", lambda name: "test-token")
+    monkeypatch.setattr(cc.httpx, "AsyncClient", _TicketSummary(status, body))
+
+    assert asyncio.run(cc._pending_ticket(_row())) is pending
+
+
+def test_a_call_waits_when_the_ticket_check_cannot_answer(monkeypatch, redis):
+    _, placed, recorded, _ = _dial(monkeypatch, pending=None)
+
+    assert placed == [] and recorded == {"status": "queued", "call_error": "ticket_check_failed"}
+    assert cc._paused_until == NOW + timedelta(minutes=5)
+
+
+def test_no_call_is_placed_once_the_checks_run_past_five(monkeypatch, redis):
+    _clock(monkeypatch, NOW + timedelta(hours=5, minutes=29, seconds=59), NOW + timedelta(hours=5, minutes=30, seconds=5))
+
+    _, placed, recorded, claims = _dial(monkeypatch)
+
+    assert len(claims) == 1 and placed == []
+    assert recorded == {"status": "queued", "call_error": "after_hours"}
 
 
 def test_a_farmer_with_a_pending_ticket_or_outside_the_test_numbers_is_not_rung(monkeypatch, redis):
@@ -321,7 +388,12 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
     answered = _row(status="dialled", attempts=1, dialled_at=five_min_ago, outbound_call_uuid="u3")
     silent = _row(status="dialled", attempts=1, dialled_at=NOW - timedelta(minutes=25), outbound_call_uuid="u4")
     ringing = _row(status="dialled", attempts=1, dialled_at=five_min_ago, outbound_call_uuid="u5")
-    outcomes = {"u1": "Failure", "u2": "Failure", "u3": "Completed", "u4": None, "u5": "Pending"}
+    long_call = _row(status="dialled", attempts=1, dialled_at=NOW - timedelta(minutes=25), outbound_call_uuid="u6")
+    stuck = _row(status="dialled", attempts=1, dialled_at=NOW - timedelta(hours=2), outbound_call_uuid="u7")
+    outcomes = {
+        "u1": "Failure", "u2": "Failure", "u3": "Completed", "u4": None, "u5": "Pending", "u6": "Pending",
+        "u7": "Pending",
+    }
 
     async def outcome(call_uuid):
         return outcomes[call_uuid]
@@ -332,7 +404,7 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
     monkeypatch.setattr(cc.outbound_call, "call_outcome", outcome)
     monkeypatch.setattr(ai_call, "session_booking_confirmed", booked)
     recorded = _recorder(monkeypatch)
-    db = _use(monkeypatch, _DB([first, second, answered, silent, ringing]))
+    db = _use(monkeypatch, _DB([first, second, answered, silent, ringing, long_call, stuck]))
 
     asyncio.run(cc._settle(NOW, TODAY))
 
@@ -342,20 +414,35 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
         answered.id: {"status": "answered", "call_booked": True, "outcome_checked_at": NOW},
         silent.id: {"status": "unknown", "call_booked": False, "outcome_checked_at": NOW},
         ringing.id: {"outcome_checked_at": NOW},
+        # Raya still has it in progress: it keeps its line, however long the call.
+        long_call.id: {"outcome_checked_at": NOW},
+        stuck.id: {"status": "unknown", "call_booked": False, "outcome_checked_at": NOW},
     }
     assert db.sql[0].startswith("UPDATE calving_calls SET status=")  # dials cut off by a restart
 
 
+def test_a_call_not_rung_on_its_day_moves_to_the_next_until_the_calving_is_60_days_old(monkeypatch, redis):
+    tomorrow = TODAY + timedelta(days=1)
+    db = _use(monkeypatch, _DB())
+
+    asyncio.run(cc._carry_over(TODAY, hours_over=True))
+
+    expire, move = db.params
+    assert expire["status"] == "expired" and tomorrow - timedelta(days=60) in expire.values()
+    assert move["due_on"] == tomorrow and "status" not in move
+    assert all("due_on <" in sql for sql in db.sql)
+
+
 def test_only_the_lease_holder_works_and_only_in_calling_hours(monkeypatch, redis):
     ran = []
-    for name in ("_expire", "_settle", "_pick", "_dial_next", "_report"):
+    for name in ("_carry_over", "_settle", "_pick", "_dial_next", "_report"):
         async def step(*args, _name=name, **kwargs):
             ran.append(_name)
 
         monkeypatch.setattr(cc, name, step)
 
     asyncio.run(cc.tick(NOW))
-    assert ran == ["_expire", "_settle", "_pick", "_dial_next"]
+    assert ran == ["_carry_over", "_settle", "_pick", "_dial_next"]
 
     ran.clear()
     redis.keys[cc._LEASE_KEY] = "another replica"
@@ -365,7 +452,7 @@ def test_only_the_lease_holder_works_and_only_in_calling_hours(monkeypatch, redi
     del redis.keys[cc._LEASE_KEY]
     asyncio.run(cc.tick(NOW + timedelta(hours=7)))  # 18:30 IST
     asyncio.run(cc.tick(NOW - timedelta(hours=3)))  # 08:30 IST
-    assert ran == ["_expire", "_settle", "_report", "_expire", "_settle"]
+    assert ran == ["_carry_over", "_settle", "_report", "_carry_over", "_settle"]
 
 
 # --- the voice side ---
@@ -396,3 +483,22 @@ def test_an_answered_calving_call_gets_its_own_hint(monkeypatch, redis):
     assert "collar" not in hint and "WhatsApp" not in hint
     collar = agent_input._heat_alert_hint(HeatAlertCall(event_id="e1", alert_id="a1", animal_no="1", tag_no="1"))
     assert "digital collar" in collar and "WhatsApp link" in collar
+
+
+def test_the_call_uuid_wins_over_a_recent_collar_call_on_the_same_mobile(monkeypatch):
+    collar = HeatAlertCall(event_id="collar", alert_id="a1", animal_no="1", tag_no="1")
+    calving = HeatAlertCall(event_id="calving", alert_id="", animal_no="2", tag_no="", kind="calving")
+
+    async def collar_call(session_id, mobile, call_type):
+        return collar if session_id == "collar-uuid" or mobile == "9000000001" else None
+
+    async def calving_call(session_id, mobile, call_type):
+        return calving if session_id == "calving-uuid" else None
+
+    monkeypatch.setattr(voice_service.heat_alert_call, "context_for_call", collar_call)
+    monkeypatch.setattr(voice_service.calving_call, "context_for_call", calving_call)
+    sarlaben_call = voice_service._sarlaben_call
+
+    assert asyncio.run(sarlaben_call("calving-uuid", "9000000001", "outbound")) is calving
+    assert asyncio.run(sarlaben_call("another-uuid", "9000000001", "outbound")) is collar
+    assert asyncio.run(sarlaben_call("another-uuid", None, "outbound")) is None

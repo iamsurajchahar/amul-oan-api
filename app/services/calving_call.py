@@ -66,10 +66,15 @@ _ERROR_PAUSE_SECONDS = 60
 _LIST_TIMEOUT_S = 90
 _LIST_RETRY_SECONDS = 30 * 60
 _DAY_KEY_SECONDS = 36 * 60 * 60
-# Raya settles a call's outcome after it ends; until then it counts as in progress.
+# Raya settles a call's outcome after it ends; while it says Pending, the call holds a line.
 _OUTCOME_FIRST_READ = timedelta(minutes=2)
 _OUTCOME_READ_EVERY = timedelta(minutes=1)
-_IN_PROGRESS_AT_MOST = timedelta(minutes=20)
+# With no outcome from Raya at all, a call stops counting as in progress after this.
+_NO_OUTCOME_AFTER = timedelta(minutes=20)
+# A call still Pending after this is taken as stuck on Raya's side, so dialling never stops for good.
+_PENDING_AT_MOST = timedelta(hours=2)
+# Amul Pashudhan could not say whether a ticket is pending: dialling waits this long.
+_TICKET_CHECK_PAUSE = timedelta(minutes=5)
 # A row left in "dialling" by a process that died mid-request may have been placed: never dialled again.
 _DIAL_INTERRUPTED_AFTER = timedelta(minutes=5)
 # A farmer answers within minutes of the dial.
@@ -113,8 +118,16 @@ def allowed(mobile: str) -> bool:
     return not only or mobile in only
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _local(now: datetime) -> datetime:
     return now.astimezone(outbound_call.IST)
+
+
+def in_calling_hours(at: datetime) -> bool:
+    return CALL_FROM <= _local(at).time() < CALL_UNTIL
 
 
 # --- who is called ---
@@ -301,15 +314,14 @@ def _species_name(value: str | None) -> str:
     return species if species in _SPECIES_GU else ""
 
 
-async def _has_pending_ticket(row: CalvingCall) -> bool:
-    """Amul Pashudhan lists a pending ticket for the farmer.
+async def _pending_ticket(row: CalvingCall) -> bool | None:
+    """Whether Amul Pashudhan lists a pending ticket for the farmer; None when it cannot say.
 
-    Unknown counts as none, as on the collar call: the booking flow handles an
-    already-booked animal.
+    Unlike the collar call, unknown is not none: nothing here is urgent, so the call waits.
     """
     token = str(get_config_value("PASHUGPT_TOKEN") or "").strip()
     if not token:
-        return False
+        return None
     try:
         async with httpx.AsyncClient(timeout=settings.farmer_backend_http_timeout_seconds) as client:
             response = await client.get(
@@ -320,8 +332,11 @@ async def _has_pending_ticket(row: CalvingCall) -> bool:
         data = response.json() if response.status_code == 200 else None
     except Exception as exc:
         logger.warning("Calving call ticket check failed id=%s reason=%s", row.id, type(exc).__name__)
-        return False
-    return isinstance(data, dict) and bool(data.get("pendingTickets"))
+        return None
+    if not isinstance(data, dict):
+        logger.warning("Calving call ticket check unusable id=%s status=%s", row.id, response.status_code)
+        return None
+    return bool(data.get("pendingTickets"))
 
 
 async def _claim_next(now: datetime, today: date) -> CalvingCall | None:
@@ -331,19 +346,20 @@ async def _claim_next(now: datetime, today: date) -> CalvingCall | None:
             await session.execute(
                 select(
                     func.max(CalvingCall.dialled_at),
-                    func.count().filter(
-                        CalvingCall.status.in_(("dialling", "dialled")),
-                        CalvingCall.dialled_at > now - _IN_PROGRESS_AT_MOST,
-                    ),
+                    func.count().filter(CalvingCall.status.in_(("dialling", "dialled"))),
                 )
             )
         ).one()
         if (last_dial and now - last_dial < DIAL_GAP) or in_progress >= settings.calving_call_max_concurrent:
             return None
-        # Retries first, then the most recent calvings.
+        # Only unions still on the list; retries first, then the most recent calvings.
         next_id = (
             select(CalvingCall.id)
-            .where(CalvingCall.status == "queued", CalvingCall.due_on == today)
+            .where(
+                CalvingCall.status == "queued",
+                CalvingCall.due_on == today,
+                CalvingCall.union_code.in_(_codes(settings.calving_call_union_codes)),
+            )
             .order_by(CalvingCall.attempts.desc(), CalvingCall.last_calving_date.desc(), CalvingCall.created_at)
             .limit(1)
             .scalar_subquery()
@@ -360,10 +376,15 @@ async def _claim_next(now: datetime, today: date) -> CalvingCall | None:
     return row
 
 
-async def _dial_next(now: datetime, today: date) -> None:
-    """Ring the next queued farmer, if any is due and Raya has room."""
+async def _dial_next(today: date) -> None:
+    """Ring the next queued farmer, if any is due and Raya has room.
+
+    The clock is read afresh at each step: a list fetch or a ticket check can take
+    long enough to cross closing time, or to bring two dials closer than DIAL_GAP.
+    """
     global _paused_until
-    if now < _paused_until:
+    now = _now()
+    if now < _paused_until or not in_calling_hours(now):
         return
     row = await _claim_next(now, today)
     if row is None:
@@ -371,11 +392,20 @@ async def _dial_next(now: datetime, today: date) -> None:
     if not allowed(row.farmer_mobile):
         await _record(row.id, status="skipped", call_error="not_allowed")
         return
-    if await _has_pending_ticket(row):
+    pending = await _pending_ticket(row)
+    if pending is None:
+        # The check is most likely down for everyone: this call and the next wait.
+        _paused_until = _now() + _TICKET_CHECK_PAUSE
+        await _record(row.id, status="queued", call_error="ticket_check_failed")
+        return
+    if pending:
         logger.info("Calving call skipped id=%s reason=pending_ticket", row.id)
         await _record(row.id, status="skipped", call_error="pending_ticket")
         return
     row.species = await _species(row) or None
+    if not in_calling_hours(_now()):
+        await _record(row.id, status="queued", call_error="after_hours")
+        return
     try:
         call_uuid = await outbound_call.initiate_call(
             _agent_id(),
@@ -386,7 +416,7 @@ async def _dial_next(now: datetime, today: date) -> None:
     except outbound_call.OutboundCallError as exc:
         if exc.retry_after is not None:
             # Raya's limit, or it was unreachable: nothing was placed. Back in the queue, after a pause.
-            _paused_until = now + timedelta(seconds=exc.retry_after)
+            _paused_until = _now() + timedelta(seconds=exc.retry_after)
             await _record(row.id, status="queued", call_error=str(exc)[:64])
             return
         # A refusal, or an ambiguous answer that may have placed the call: never dialled again.
@@ -395,12 +425,13 @@ async def _dial_next(now: datetime, today: date) -> None:
             extra={"event": "calving_call_not_placed", "step": "calving_call", "error_type": str(exc)[:64],
                    "outcome": "error"},
         )
-        await _record(row.id, status="failed", call_error=str(exc)[:64], species=row.species)
+        await _record(row.id, status="failed", call_error=str(exc)[:64], species=row.species, dialled_at=_now())
         return
     logger.info("Calving call placed id=%s call_uuid=%s attempt=%s", row.id, call_uuid, row.attempts + 1)
+    # The dial's own time, not the claim's: DIAL_GAP is measured from it.
     await _record(
         row.id, status="dialled", outbound_call_uuid=call_uuid, attempts=row.attempts + 1, species=row.species,
-        outcome_checked_at=None, call_error=None,
+        dialled_at=_now(), outcome_checked_at=None, call_error=None,
     )
 
 
@@ -432,12 +463,18 @@ async def _settle(now: datetime, today: date) -> None:
         await session.commit()
     for row in rows:
         outcome = await outbound_call.call_outcome(row.outbound_call_uuid)
+        age = now - row.dialled_at
         if outcome == "Failure":
             if row.attempts <= RETRIES:
                 await _record(row.id, status="queued", due_on=today + timedelta(days=1), call_error="unanswered")
             else:
                 await _record(row.id, status="unanswered", outcome_checked_at=now)
-        elif outcome == "Completed" or row.dialled_at <= now - _IN_PROGRESS_AT_MOST:
+        elif outcome == "Completed" or (outcome is None and age >= _NO_OUTCOME_AFTER) or age >= _PENDING_AT_MOST:
+            if outcome == "Pending":
+                logger.error(
+                    "Calving call still pending on Raya id=%s call_uuid=%s", row.id, row.outbound_call_uuid,
+                    extra={"event": "calving_call_stuck", "step": "calving_call", "outcome": "error"},
+                )
             # Raya's outcome API may not answer; the booking marker on the voice session (the call UUID) still does.
             booked = await session_booking_confirmed(row.outbound_call_uuid)
             status = "answered" if outcome == "Completed" or booked else "unknown"
@@ -446,15 +483,20 @@ async def _settle(now: datetime, today: date) -> None:
             await _record(row.id, outcome_checked_at=now)
 
 
-async def _expire(today: date, hours_over: bool) -> None:
-    """Queued calls whose day has passed are not rung."""
-    last_due = today if hours_over else today - timedelta(days=1)
+async def _carry_over(today: date, hours_over: bool) -> None:
+    """A queued call not rung on its day moves to the next calling day, until its calving is past MAX_DAYS.
+
+    The row would otherwise keep the animal from ever being picked again for this calving.
+    """
+    next_due = today + timedelta(days=1) if hours_over else today
+    missed = (CalvingCall.status == "queued", CalvingCall.due_on < next_due)
     async with get_webhook_session() as session:
         await session.execute(
             update(CalvingCall)
-            .where(CalvingCall.status == "queued", CalvingCall.due_on <= last_due)
+            .where(*missed, CalvingCall.last_calving_date < next_due - timedelta(days=MAX_DAYS))
             .values(status="expired")
         )
+        await session.execute(update(CalvingCall).where(*missed).values(due_on=next_due))
         await session.commit()
 
 
@@ -508,12 +550,12 @@ async def tick(now: datetime) -> None:
     if not await _lead():
         return
     today, at = _local(now).date(), _local(now).time()
-    await _expire(today, hours_over=at >= CALL_UNTIL)
+    await _carry_over(today, hours_over=at >= CALL_UNTIL)
     await _settle(now, today)
-    if CALL_FROM <= at < CALL_UNTIL:
+    if in_calling_hours(now):
         for union_code in _codes(settings.calving_call_union_codes):
             await _pick(union_code, today)
-        await _dial_next(now, today)
+        await _dial_next(today)
     elif at >= REPORT_AT:
         await _report(today)
 
@@ -522,7 +564,7 @@ async def _run() -> None:
     while True:
         pause = _TICK_SECONDS
         try:
-            await tick(datetime.now(timezone.utc))
+            await tick(_now())
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -618,7 +660,7 @@ async def _placed_call(session_id: str, mobile: str | None) -> CalvingCall | Non
                     .where(
                         placed,
                         CalvingCall.farmer_mobile == mobile,
-                        CalvingCall.dialled_at > datetime.now(timezone.utc) - _ANSWER_WINDOW,
+                        CalvingCall.dialled_at > _now() - _ANSWER_WINDOW,
                     )
                     .order_by(CalvingCall.dialled_at.desc())
                     .limit(1)
