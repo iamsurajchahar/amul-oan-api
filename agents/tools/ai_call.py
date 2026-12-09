@@ -7,7 +7,7 @@ import time
 
 import httpx
 from pydantic_ai import RunContext
-from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.tools import ToolDefinition
 
 from agents.deps import FarmerContext
@@ -130,60 +130,159 @@ INVALID_IDENTIFIERS_MESSAGE = (
 )
 
 
-# With two or more technicians the farmer must pick one. Told only the species, the
-# model has booked the first technician in the list itself (dev, 5 Nov 2026: "for
-# the buffalo" booked Mahesh, whom the farmer never named, and her "send Dinesh"
-# then booked a second visit). A pick is the technician's name or mobile number in
-# the farmer's own messages, or a position ("the second one", or just "2").
-_POSITION_PICK = re.compile(r"\b(first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th)\b|^\W*\d\W*$", re.IGNORECASE)
-_NAME_SPLIT = re.compile(r"[\s(),.;:/-]+")
+# With two or more technicians the farmer must pick one, and the booking must be for
+# the one she picked. Told only the species, the model has booked the first
+# technician in the list itself (dev, 5 Nov 2026: "for the buffalo" booked Mahesh,
+# whom the farmer never named, and her "send Dinesh" then booked a second visit).
+# Her choice is her latest message that picks: by a part of a technician's name that
+# no other technician shares ("Dinesh", not "Patel"), by mobile number, or by
+# position ("the second one", or just "2"). An older pick stops counting once she
+# picks again, and a message that fits two technicians is not a pick of either.
+_ORDINALS = {
+    "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2,
+    "fourth": 3, "4th": 3, "fifth": 4, "5th": 4, "last": -1,
+}
+_ORDINAL = "|".join(_ORDINALS)
+# A position counts only when it is said as a choice: "the second one", "number 2", or
+# a reply that is nothing but the position. "Last night" or "first time" is no pick.
+_POSITION_ONLY = re.compile(rf"^\W*(?:the\s+)?(?:({_ORDINAL})|(\d))\W*$", re.IGNORECASE)
+_POSITION_PHRASE = re.compile(
+    rf"\b({_ORDINAL})\s+(?:one|technician|person|option)\b|\b(?:number|option)\s*(\d)\b", re.IGNORECASE
+)
+_NAME_SPLIT = re.compile(r"[\s(),.;:/'\"!?-]+")
+# Name parts that are titles, not names: "bhai" in "Dinesh Bhai" picks no one.
+_TITLES = {"bhai", "ben", "behen", "shri", "sri", "ભાઈ", "બેન", "શ્રી"}
+# Chat sends the farmer's words as **User:** "..." after any server-owned context
+# (memory, milk, soil card); a technician named there is not her pick.
+_FARMER_WORDS = '**User:** "'
+_UNCLEAR = object()
+
+
+def _farmer_words(content: str) -> str:
+    start = content.rfind(_FARMER_WORDS)
+    if start < 0:
+        return content
+    words = content[start + len(_FARMER_WORDS):]
+    return words[:-1] if words.endswith('"') else words
 
 
 def _farmer_texts(messages) -> list[str]:
-    """The farmer's own messages in this run: the question and the chat history."""
+    """The farmer's own messages in this run, newest first: the question and the chat history."""
     return [
-        part.content
-        for message in messages or []
+        _farmer_words(part.content)
+        for message in reversed(messages or [])
         if isinstance(message, ModelRequest)
-        for part in message.parts
+        for part in reversed(message.parts)
         if isinstance(part, UserPromptPart) and isinstance(part.content, str)
     ]
 
 
-def _farmer_picked(technician, messages) -> bool:
-    """True when the farmer's messages name this technician (any part of the name
-    of three letters or more, in English or Gujarati, or the start of one, as
-    "Dinesh" for DINESHBHAI; or the mobile number) or pick one by position. Without
-    the messages there is nothing to check, so it allows."""
-    texts = _farmer_texts(messages)
-    if not texts:
-        return True
-    parts = {
+def _technician_options(technicians) -> list:
+    """The society's technicians, each once, in the order the profile lists them."""
+    seen: set[str] = set()
+    options = []
+    for technician in technicians:
+        if technician.userId and technician.userId not in seen:
+            seen.add(technician.userId)
+            options.append(technician)
+    return options
+
+
+def _mobile(technician) -> str:
+    return re.sub(r"\D", "", technician.mobileNumber or "")[-10:]
+
+
+def _name_parts(technician) -> set[str]:
+    return {
         part.casefold()
         for name in (technician.fullName, technician.gujaratiFullName)
         for part in _NAME_SPLIT.split(name or "")
-        if len(part) >= 3
+        if len(part) >= 3 and part.casefold() not in _TITLES
     }
-    mobile = re.sub(r"\D", "", technician.mobileNumber or "")[-10:]
-    for text in texts:
-        folded = text.casefold()
-        if any(part in folded for part in parts):
-            return True
-        words = [word for word in _NAME_SPLIT.split(folded) if len(word) >= 4]
-        if any(part.startswith(word) for part in parts for word in words):
-            return True
-        if len(mobile) == 10 and mobile in re.sub(r"\D", "", text):
-            return True
-        if _POSITION_PICK.search(text):
-            return True
-    return False
+
+
+def _names(word: str, part: str) -> bool:
+    """A word names a name part: "dinesh" names DINESHBHAI, "દિનેશભાઈને" names દિનેશ."""
+    return word == part or word.startswith(part) or (len(word) >= 4 and part.startswith(word))
+
+
+def _shown_order(options, messages) -> list:
+    """The technicians in the order the farmer last saw them: the latest reply that
+    gives two or more of their mobile numbers, else the profile's order."""
+    for message in reversed(messages or []):
+        if not isinstance(message, ModelResponse):
+            continue
+        digits = re.sub(r"\D", "", " ".join(
+            part.content for part in message.parts if isinstance(part, TextPart)
+        ))
+        found = sorted(
+            (digits.find(_mobile(t)), i) for i, t in enumerate(options)
+            if len(_mobile(t)) == 10 and _mobile(t) in digits
+        )
+        if len(found) >= 2:
+            shown = [options[i] for _, i in found]
+            return shown + [t for t in options if t not in shown]
+    return options
+
+
+def _position(text: str) -> int | None:
+    match = _POSITION_ONLY.match(text) or _POSITION_PHRASE.search(text)
+    if not match:
+        return None
+    ordinal, number = match.group(1), match.group(2)
+    if ordinal:
+        return _ORDINALS[ordinal.casefold()]
+    return int(number) - 1 if int(number) >= 1 else None
+
+
+def _farmer_choice(options, messages):
+    """The technician the farmer's latest picking message names, _UNCLEAR when that
+    message fits more than one (or a position with no technician), or None when no
+    message picks."""
+    order = _shown_order(options, messages)
+    parts = {t.userId: _name_parts(t) for t in options}
+    shared = {
+        part for uid, own in parts.items() for part in own
+        if any(part in other for other_uid, other in parts.items() if other_uid != uid)
+    }
+    for text in _farmer_texts(messages):
+        words = [word for word in _NAME_SPLIT.split(text.casefold()) if word]
+        digits = re.sub(r"\D", "", text)
+        picked: set[str] = set()
+        for technician in options:
+            mobile = _mobile(technician)
+            if len(mobile) == 10 and mobile in digits:
+                picked.add(technician.userId)
+            if any(_names(word, part) for word in words for part in parts[technician.userId] - shared):
+                picked.add(technician.userId)
+        position = _position(text)
+        if position is not None:
+            if -len(order) <= position < len(order):
+                picked.add(order[position].userId)
+            else:
+                return _UNCLEAR
+        if len(picked) == 1:
+            (uid,) = picked
+            return next(t for t in options if t.userId == uid)
+        if picked:
+            return _UNCLEAR
+    return None
+
+
+def _technician_label(technician) -> str:
+    return f"{technician.display_full_name or technician.fullName} ({technician.mobileNumber})"
 
 
 def _choose_technician_message(technicians) -> str:
-    choices = "\n".join(
-        f"- {t.display_full_name or t.fullName} ({t.mobileNumber})" for t in technicians if t.userId
-    )
+    choices = "\n".join(f"- {_technician_label(t)}" for t in technicians if t.userId)
     return f"No booking was made yet. Please choose the technician you want:\n{choices}"
+
+
+def _other_technician_message(choice) -> str:
+    return (
+        "No booking was made yet. The farmer's latest choice is "
+        f"{_technician_label(choice)}, not the technician in this request."
+    )
 
 
 def _invalid_booking_identifier(
@@ -577,10 +676,20 @@ async def create_ai_call(
             "Artificial insemination call booking failed.\n\n"
             "Unable to verify your farmer and technician details at the moment."
         )
-    if len(technicians) > 1 and not _farmer_picked(technician, getattr(ctx, "messages", None)):
-        logger.info("AI call held: the farmer has not picked a technician; session=%s", session_id)
-        report_tool("error", "the farmer has not picked a technician")
-        return _choose_technician_message(technicians)
+    options = _technician_options(technicians)
+    messages = getattr(ctx, "messages", None)
+    # A run with no farmer messages has nothing to check against.
+    if len(options) > 1 and _farmer_texts(messages):
+        choice = _farmer_choice(options, messages)
+        if choice is None or choice is _UNCLEAR:
+            logger.info("AI call held: the farmer has not picked one technician; session=%s", session_id)
+            report_tool("error", "the farmer has not picked a technician" if choice is None
+                        else "the farmer's pick fits more than one technician")
+            return _choose_technician_message(options)
+        if choice.userId != user_id:
+            logger.info("AI call held: the farmer picked another technician; session=%s", session_id)
+            report_tool("error", "the farmer picked another technician")
+            return _other_technician_message(choice)
     union_code = account.union_code
     society_code = account.society_code
     farmer_code = account.farmer_code

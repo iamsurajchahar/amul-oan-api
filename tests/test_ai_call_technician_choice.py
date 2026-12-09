@@ -1,15 +1,16 @@
-"""With two or more technicians, create_ai_call books only once the farmer has picked one.
+"""With two or more technicians, create_ai_call books only the technician the farmer picked.
 
 On dev on 5 Nov 2026 (fixture farmer F2) the farmer was shown Mahesh and Dinesh, answered
 only "for the buffalo", and the model booked Mahesh itself; her "send Dinesh Patel" then
-booked a second visit.
+booked a second visit. A review of the first fix (12-09) found that any position word, an
+older pick, or a shared surname still let the wrong technician through.
 """
 
 import asyncio
 from types import SimpleNamespace
 
 import pytest
-from pydantic_ai.messages import ModelRequest, UserPromptPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from agents.tools import ai_call
 from agents.tools.beckn import amul as beckn_amul
@@ -62,17 +63,72 @@ def _book(monkeypatch, ctx, user_id, technicians=TECHNICIANS):
 
 @pytest.mark.parametrize("farmer_said", [
     ("I want to book a technician visit for artificial insemination.", "For the buffalo. Laxmi has come into heat."),
+    # "last" here is about the night, not a technician.
+    ("Book AI for my buffalo, she came into heat last night.",),
+    # Fits both: not a pick of either.
+    ("Send Mahesh or Dinesh, whoever is free.",),
+    # Memory is server context, not her words.
+    ('**What you remember about this farmer from earlier conversations:**\n'
+     'She usually books Mahesh Chaudhary.\n\n**User:** "Book AI for my buffalo."',),
+])
+def test_no_booking_until_she_picks_one_technician(monkeypatch, farmer_said):
+    result, booked = _book(monkeypatch, _ctx(*farmer_said), MAHESH)
+    assert booked == []
+    assert result.startswith("No booking was made yet. Please choose")
+    assert "મહેશ ચૌધરી (5550000203)" in result and "દિનેશ પટેલ (5550000204)" in result
+
+
+@pytest.mark.parametrize("farmer_said", [
     ("Send Dinesh Patel.",),  # she named Dinesh, the model picked Mahesh
+    ("For the buffalo.", "The second one."),
+    ("Send Mahesh.", "Actually send Dinesh instead."),  # her latest pick counts
+    ("For the buffalo.", "Book the one on 5550000204."),
 ])
 def test_no_booking_with_a_technician_she_did_not_pick(monkeypatch, farmer_said):
     result, booked = _book(monkeypatch, _ctx(*farmer_said), MAHESH)
     assert booked == []
-    assert result.startswith("No booking was made yet")
-    assert "મહેશ ચૌધરી (5550000203)" in result and "દિનેશ પટેલ (5550000204)" in result
+    assert result.startswith("No booking was made yet. The farmer's latest choice is દિનેશ પટેલ (5550000204)")
+
+
+def test_a_shared_surname_picks_no_one_else(monkeypatch):
+    technicians = [
+        beckn_amul.AITechnicianRecord(userId=MAHESH, fullName="Mahesh Patel", mobileNumber="5550000203"),
+        beckn_amul.AITechnicianRecord(userId=DINESH, fullName="Dinesh Patel", mobileNumber="5550000204"),
+    ]
+    result, booked = _book(monkeypatch, _ctx("For the buffalo.", "Send Dinesh Patel."), MAHESH, technicians)
+    assert booked == []
+    assert "latest choice is Dinesh Patel (5550000204)" in result
+
+    result, booked = _book(monkeypatch, _ctx("For the buffalo.", "Send Patel."), MAHESH, technicians)
+    assert booked == []
+    assert "Please choose" in result
+
+
+def test_a_position_counts_in_the_order_she_was_shown(monkeypatch):
+    """The reply listed Dinesh first, so "the first one" is Dinesh."""
+    shown = ModelResponse(parts=[TextPart(content=(
+        "Which technician would you like?\n1. Dinesh Patel - 5550000204\n2. Mahesh Chaudhary - 5550000203"
+    ))])
+    ctx = _ctx("Book AI for my buffalo.", "The first one.")
+    ctx.messages.insert(1, shown)
+
+    result, booked = _book(monkeypatch, ctx, MAHESH)
+    assert booked == []
+    assert "latest choice is દિનેશ પટેલ (5550000204)" in result
+
+    result, booked = _book(monkeypatch, ctx, DINESH)
+    assert booked == [DINESH]
+
+
+def test_a_position_with_no_technician_is_not_a_pick(monkeypatch):
+    result, booked = _book(monkeypatch, _ctx("For the buffalo.", "The fifth one."), DINESH)
+    assert booked == []
+    assert "Please choose" in result
 
 
 @pytest.mark.parametrize("pick", [
     "Send Dinesh Patel.", "દિનેશભાઈને મોકલજો.", "Book the one on 5550000204.", "The second one.", "2",
+    "Number 2 please.", '**User:** "Send Dinesh."',
 ])
 def test_booking_once_she_picks(monkeypatch, pick):
     result, booked = _book(monkeypatch, _ctx("For the buffalo.", pick), DINESH)
