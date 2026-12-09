@@ -114,6 +114,16 @@
   },
   {
     "gu_terms": [
+      "કથીરી",
+      "કથરી",
+      "કથિરી",
+      "kathiri"
+    ],
+    "type": "hardcode",
+    "rule": "કથીરી / કથરી / કથિરી / kathiri (also કથીરીયો, કથરીઓ, કથિરીઓ) is the farmers' word for small parasites on livestock skin, such as mites or ticks; farmers often say it together with ઇતરડી or ઝીંગોડા (ticks). When translating to English, render it as 'skin parasites (mites or ticks)'. NEVER translate it as retained placenta or any unrelated condition such as mastitis or ketosis, and never leave the Gujarati word untranslated. As a person's surname (Kathiriya) it stays a name. Skin parasite control is an ectoparasite topic — search for cattle tick and mite control acaricide treatment."
+  },
+  {
+    "gu_terms": [
       "ખરવા-મોવાસા",
       "ખરવા મોવાસા",
       "ખરવામોવાસા",
