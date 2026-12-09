@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS calving_calls (
     dialled_at TIMESTAMPTZ,
     outbound_call_uuid VARCHAR(64),
     outcome_checked_at TIMESTAMPTZ,
+    pending_at TIMESTAMPTZ,
     call_error VARCHAR(64),
     call_booked BOOLEAN NOT NULL DEFAULT FALSE,
 

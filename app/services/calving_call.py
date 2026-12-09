@@ -69,11 +69,11 @@ _DAY_KEY_SECONDS = 36 * 60 * 60
 # Raya settles a call's outcome after it ends; while it says Pending, the call holds a line.
 _OUTCOME_FIRST_READ = timedelta(minutes=2)
 _OUTCOME_READ_EVERY = timedelta(minutes=1)
-# With no outcome from Raya at all, a call stops counting as in progress after this.
+# A call Raya has never said is in progress (its outcome API not answering for us) stops counting after this.
 _NO_OUTCOME_AFTER = timedelta(minutes=20)
 # A call still Pending after this is taken as stuck on Raya's side, so dialling never stops for good.
 _PENDING_AT_MOST = timedelta(hours=2)
-# Amul Pashudhan could not say whether a ticket is pending: dialling waits this long.
+# Amul Pashudhan could not say whether a ticket is pending: the farmer waits a day, the others this long.
 _TICKET_CHECK_PAUSE = timedelta(minutes=5)
 # A row left in "dialling" by a process that died mid-request may have been placed: never dialled again.
 _DIAL_INTERRUPTED_AFTER = timedelta(minutes=5)
@@ -128,6 +128,11 @@ def _local(now: datetime) -> datetime:
 
 def in_calling_hours(at: datetime) -> bool:
     return CALL_FROM <= _local(at).time() < CALL_UNTIL
+
+
+def in_window(row: CalvingCall, day: date) -> bool:
+    """``day`` is still at most MAX_DAYS after the row's calving: a call or a retry may go out on it."""
+    return (day - row.last_calving_date).days <= MAX_DAYS
 
 
 # --- who is called ---
@@ -333,10 +338,11 @@ async def _pending_ticket(row: CalvingCall) -> bool | None:
     except Exception as exc:
         logger.warning("Calving call ticket check failed id=%s reason=%s", row.id, type(exc).__name__)
         return None
-    if not isinstance(data, dict):
+    # A summary always carries the list; null or [] is no ticket. Without it, the answer says nothing.
+    if not isinstance(data, dict) or "pendingTickets" not in data:
         logger.warning("Calving call ticket check unusable id=%s status=%s", row.id, response.status_code)
         return None
-    return bool(data.get("pendingTickets"))
+    return bool(data["pendingTickets"])
 
 
 async def _claim_next(now: datetime, today: date) -> CalvingCall | None:
@@ -352,13 +358,14 @@ async def _claim_next(now: datetime, today: date) -> CalvingCall | None:
         ).one()
         if (last_dial and now - last_dial < DIAL_GAP) or in_progress >= settings.calving_call_max_concurrent:
             return None
-        # Only unions still on the list; retries first, then the most recent calvings.
+        # Only unions still on the list and calvings still in the window; retries first, then the most recent.
         next_id = (
             select(CalvingCall.id)
             .where(
                 CalvingCall.status == "queued",
                 CalvingCall.due_on == today,
                 CalvingCall.union_code.in_(_codes(settings.calving_call_union_codes)),
+                CalvingCall.last_calving_date >= today - timedelta(days=MAX_DAYS),
             )
             .order_by(CalvingCall.attempts.desc(), CalvingCall.last_calving_date.desc(), CalvingCall.created_at)
             .limit(1)
@@ -394,9 +401,10 @@ async def _dial_next(today: date) -> None:
         return
     pending = await _pending_ticket(row)
     if pending is None:
-        # The check is most likely down for everyone: this call and the next wait.
+        # Tomorrow for this farmer, so one farmer's bad answer cannot hold the queue all day;
+        # a short pause for the rest, in case the check is down for everyone.
         _paused_until = _now() + _TICKET_CHECK_PAUSE
-        await _record(row.id, status="queued", call_error="ticket_check_failed")
+        await _record(row.id, status="queued", due_on=today + timedelta(days=1), call_error="ticket_check_failed")
         return
     if pending:
         logger.info("Calving call skipped id=%s reason=pending_ticket", row.id)
@@ -431,7 +439,7 @@ async def _dial_next(today: date) -> None:
     # The dial's own time, not the claim's: DIAL_GAP is measured from it.
     await _record(
         row.id, status="dialled", outbound_call_uuid=call_uuid, attempts=row.attempts + 1, species=row.species,
-        dialled_at=_now(), outcome_checked_at=None, call_error=None,
+        dialled_at=_now(), outcome_checked_at=None, pending_at=None, call_error=None,
     )
 
 
@@ -464,21 +472,30 @@ async def _settle(now: datetime, today: date) -> None:
     for row in rows:
         outcome = await outbound_call.call_outcome(row.outbound_call_uuid)
         age = now - row.dialled_at
+        tomorrow = today + timedelta(days=1)
         if outcome == "Failure":
-            if row.attempts <= RETRIES:
-                await _record(row.id, status="queued", due_on=today + timedelta(days=1), call_error="unanswered")
+            if row.attempts <= RETRIES and in_window(row, tomorrow):
+                await _record(row.id, status="queued", due_on=tomorrow, call_error="unanswered")
             else:
                 await _record(row.id, status="unanswered", outcome_checked_at=now)
-        elif outcome == "Completed" or (outcome is None and age >= _NO_OUTCOME_AFTER) or age >= _PENDING_AT_MOST:
-            if outcome == "Pending":
+        elif (
+            outcome == "Completed"
+            # Once Raya has said Pending, a poll that fails does not free the call's line; only the ceiling does.
+            or (outcome is None and row.pending_at is None and age >= _NO_OUTCOME_AFTER)
+            or age >= _PENDING_AT_MOST
+        ):
+            if outcome != "Completed" and age >= _PENDING_AT_MOST:
                 logger.error(
-                    "Calving call still pending on Raya id=%s call_uuid=%s", row.id, row.outbound_call_uuid,
+                    "Calving call still in progress after 2 h, its line freed id=%s call_uuid=%s outcome=%s",
+                    row.id, row.outbound_call_uuid, outcome,
                     extra={"event": "calving_call_stuck", "step": "calving_call", "outcome": "error"},
                 )
             # Raya's outcome API may not answer; the booking marker on the voice session (the call UUID) still does.
             booked = await session_booking_confirmed(row.outbound_call_uuid)
             status = "answered" if outcome == "Completed" or booked else "unknown"
             await _record(row.id, status=status, call_booked=booked, outcome_checked_at=now)
+        elif outcome == "Pending":
+            await _record(row.id, outcome_checked_at=now, pending_at=now)
         else:
             await _record(row.id, outcome_checked_at=now)
 

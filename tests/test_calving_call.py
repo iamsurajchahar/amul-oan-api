@@ -270,6 +270,15 @@ def test_a_union_taken_off_the_list_is_not_rung_from_the_queue(monkeypatch, redi
     assert ["2017"] in db.params[1].values()
 
 
+def test_a_calving_past_60_days_is_not_rung_from_the_queue(monkeypatch, redis):
+    db = _use(monkeypatch, _DB((None, 0), None))
+
+    asyncio.run(cc._claim_next(NOW, TODAY))
+
+    assert "calving_calls.last_calving_date >=" in db.sql[1]
+    assert TODAY - timedelta(days=60) in db.params[1].values()
+
+
 def _dial(monkeypatch, error=None, pending=False):
     row, placed, claims = _row(), [], []
 
@@ -306,7 +315,7 @@ def test_a_placed_call_carries_the_script_and_is_recorded(monkeypatch, redis):
     assert set(args) == {"script", "animal_no", "tag_no", "alert_id"} and "ગાય" in args["script"]
     assert recorded == {
         "status": "dialled", "outbound_call_uuid": "call-uuid-1", "attempts": 1, "species": "cow",
-        "dialled_at": NOW, "outcome_checked_at": None, "call_error": None,
+        "dialled_at": NOW, "outcome_checked_at": None, "pending_at": None, "call_error": None,
     }
 
 
@@ -346,8 +355,15 @@ class _TicketSummary:
 
 @pytest.mark.parametrize(
     "status, body, pending",
-    [(503, {}, None), (200, ["not", "a", "summary"], None), (200, {"pendingTickets": 0}, False),
-     (200, {"pendingTickets": 2}, True)],
+    [
+        (503, {}, None),
+        (200, ["not", "a", "summary"], None),
+        (200, {}, None),
+        (200, {"farmerDetails": {"farmerCode": "F1"}}, None),
+        (200, {"pendingTickets": None}, False),
+        (200, {"pendingTickets": []}, False),
+        (200, {"pendingTickets": [{"ticketNumber": "T1"}]}, True),
+    ],
 )
 def test_the_ticket_check_says_unknown_when_amul_pashudhan_cannot_answer(monkeypatch, status, body, pending):
     monkeypatch.setattr(cc, "get_config_value", lambda name: "test-token")
@@ -359,7 +375,10 @@ def test_the_ticket_check_says_unknown_when_amul_pashudhan_cannot_answer(monkeyp
 def test_a_call_waits_when_the_ticket_check_cannot_answer(monkeypatch, redis):
     _, placed, recorded, _ = _dial(monkeypatch, pending=None)
 
-    assert placed == [] and recorded == {"status": "queued", "call_error": "ticket_check_failed"}
+    # Tomorrow, so a farmer whose check never answers cannot hold the queue all day.
+    assert placed == [] and recorded == {
+        "status": "queued", "due_on": TODAY + timedelta(days=1), "call_error": "ticket_check_failed",
+    }
     assert cc._paused_until == NOW + timedelta(minutes=5)
 
 
@@ -390,9 +409,17 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
     ringing = _row(status="dialled", attempts=1, dialled_at=five_min_ago, outbound_call_uuid="u5")
     long_call = _row(status="dialled", attempts=1, dialled_at=NOW - timedelta(minutes=25), outbound_call_uuid="u6")
     stuck = _row(status="dialled", attempts=1, dialled_at=NOW - timedelta(hours=2), outbound_call_uuid="u7")
+    lost_poll = _row(
+        status="dialled", attempts=1, dialled_at=NOW - timedelta(minutes=23), pending_at=NOW - timedelta(minutes=2),
+        outbound_call_uuid="u8",
+    )
+    day_60 = _row(
+        status="dialled", attempts=1, dialled_at=five_min_ago, last_calving_date=TODAY - timedelta(days=60),
+        outbound_call_uuid="u9",
+    )
     outcomes = {
         "u1": "Failure", "u2": "Failure", "u3": "Completed", "u4": None, "u5": "Pending", "u6": "Pending",
-        "u7": "Pending",
+        "u7": "Pending", "u8": None, "u9": "Failure",
     }
 
     async def outcome(call_uuid):
@@ -404,7 +431,7 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
     monkeypatch.setattr(cc.outbound_call, "call_outcome", outcome)
     monkeypatch.setattr(ai_call, "session_booking_confirmed", booked)
     recorded = _recorder(monkeypatch)
-    db = _use(monkeypatch, _DB([first, second, answered, silent, ringing, long_call, stuck]))
+    db = _use(monkeypatch, _DB([first, second, answered, silent, ringing, long_call, stuck, lost_poll, day_60]))
 
     asyncio.run(cc._settle(NOW, TODAY))
 
@@ -412,11 +439,16 @@ def test_an_unanswered_call_is_tried_once_more_the_next_day(monkeypatch, redis):
         first.id: {"status": "queued", "due_on": TODAY + timedelta(days=1), "call_error": "unanswered"},
         second.id: {"status": "unanswered", "outcome_checked_at": NOW},
         answered.id: {"status": "answered", "call_booked": True, "outcome_checked_at": NOW},
+        # Raya never said Pending: its outcome API is not answering, so the line is freed after 20 minutes.
         silent.id: {"status": "unknown", "call_booked": False, "outcome_checked_at": NOW},
-        ringing.id: {"outcome_checked_at": NOW},
+        ringing.id: {"outcome_checked_at": NOW, "pending_at": NOW},
         # Raya still has it in progress: it keeps its line, however long the call.
-        long_call.id: {"outcome_checked_at": NOW},
+        long_call.id: {"outcome_checked_at": NOW, "pending_at": NOW},
         stuck.id: {"status": "unknown", "call_booked": False, "outcome_checked_at": NOW},
+        # One failed poll after a Pending does not free the line.
+        lost_poll.id: {"outcome_checked_at": NOW},
+        # Its retry would fall on day 61.
+        day_60.id: {"status": "unanswered", "outcome_checked_at": NOW},
     }
     assert db.sql[0].startswith("UPDATE calving_calls SET status=")  # dials cut off by a restart
 

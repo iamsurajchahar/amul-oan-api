@@ -115,8 +115,9 @@ Off unless `CALVING_CALL_UNION_CODES` is set (plus the Raya key, an agent id and
   unions still in `CALVING_CALL_UNION_CODES`. New calls start at least 25 s apart,
   counted from the previous dial (Raya allows one per 20 s per key), with at most
   `CALVING_CALL_MAX_CONCURRENT` (default 5) in progress. A pending ticket in
-  `GetFarmerTicketSummary` skips the farmer; when that check cannot answer, the call
-  goes back in the queue and dialling waits 5 minutes. A row becomes `dialling` before
+  `GetFarmerTicketSummary` skips the farmer; when that check cannot answer (an error,
+  or a reply without `pendingTickets`), the farmer moves to the next day and dialling
+  waits 5 minutes. A row becomes `dialling` before
   the dial, so it is never rung twice; a 429 or an unreachable Raya puts it back in the
   queue and pauses dialling.
 - The agent (`RAYA_CALVING_CALL_AGENT_ID`, else `RAYA_HEAT_ALERT_AGENT_ID`) gets the
@@ -124,13 +125,14 @@ Off unless `CALVING_CALL_UNION_CODES` is set (plus the Raya key, an agent id and
   (`assets/prompts/calving_call_script_gu.md`) with the species, the Pashu Aadhaar and
   the days since calving.
 - The outcome is read from `GET <RAYA_OUTBOUND_CALL_API_URL>/<call uuid>`: `Failure`
-  (not answered) is tried once more the next day, then `unanswered`; `Completed` is
-  `answered`, with `call_booked` from the voice session's booking. A call Raya calls
-  `Pending` keeps counting as in progress, up to 2 hours (then `unknown`, logged as
-  `event=calving_call_stuck`). With no outcome from Raya at all, it stops counting
+  (not answered) is tried once more the next day if that is still within 60 days of
+  the calving, else `unanswered`; `Completed` is `answered`, with `call_booked` from the
+  voice session's booking. Once Raya has said `Pending` (`pending_at`), the call keeps
+  counting as in progress, a failed poll included, up to 2 hours (then `unknown`, logged
+  as `event=calving_call_stuck`). A call Raya never gave an outcome for stops counting
   after 20 minutes (`unknown`).
 - A queued call not rung on its day moves to the next day, until its calving is more
-  than 60 days old (`expired`).
+  than 60 days old (`expired`); no call goes out past day 60.
 - The voice side matches the call as for the collar call, a call UUID of either kind
   before a mobile, and the agent hint says it is a calving reminder: a farmer who says
   the animal is inseminated or pregnant is not booked.

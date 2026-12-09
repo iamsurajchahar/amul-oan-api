@@ -137,5 +137,7 @@ class CalvingCall(WebhookBase):
     dialled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     outbound_call_uuid: Mapped[str | None] = mapped_column(String(64))
     outcome_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When Raya last said the call was in progress: a poll that fails after that does not free its line.
+    pending_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     call_error: Mapped[str | None] = mapped_column(String(64))
     call_booked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
