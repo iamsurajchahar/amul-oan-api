@@ -89,7 +89,10 @@ async def _is_outbound_consent_turn(session_id: str, call_type: str, history: li
 async def _sarlaben_call(session_id: str, mobile: Optional[str], call_type: str) -> Optional[HeatAlertCall]:
     """The collar or calving call this session answers: a call UUID match of either
     kind first, then the mobile we rang. A farmer rung for both within hours is
-    matched to the call this session is, not to whichever kind is checked first."""
+    matched to the call this session is, not to whichever kind is checked first.
+    An inbound turn is matched by the collar call UUID alone: one lookup, as before."""
+    if not _outbound.is_outbound(call_type):
+        return await heat_alert_call.context_for_call(session_id, mobile, call_type)
     for rung in (None, mobile) if mobile else (None,):
         for context_for_call in (heat_alert_call.context_for_call, calving_call.context_for_call):
             call = await context_for_call(session_id, rung, call_type)

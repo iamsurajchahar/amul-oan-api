@@ -176,6 +176,19 @@ def test_only_animals_45_to_60_days_after_calving_with_a_mobile_most_recent_firs
     ]
 
 
+def test_kutch_is_left_out_under_the_long_union_name_amul_sends():
+    # Kutch's own list (union 2032) as sent on 2026-12-09, cut at 30 characters, then other spellings.
+    barred = ["Kachchh District cooperative M", "KUTCH DIST.CO-OP.MILK PROD.UNI", "Sarhad Dairy"]
+    kept = [
+        "Kaira District Co-operative Mi", "BANASKANTHA DISTRICT CO OPERAT", "GHANDHINAGAR DIST.CO-OP.MILK P",
+        "Mehsana District Co-operative ", "Panchmahal dairy", "Shree Morbi Jilla Mahila Coope",
+    ]
+    names = barred + kept
+    records = [_listed(f"T{i}", mobile=f"90000000{i:02d}", union=name) for i, name in enumerate(names)]
+
+    assert sorted(names[int(c.animal_tag_no[1:])] for c in cc.candidates(records, TODAY)) == sorted(kept)
+
+
 def test_one_call_per_mobile_never_twice_for_a_calving_nor_soon_after_another(monkeypatch, redis):
     calved = TODAY - timedelta(days=50)
     found = [
@@ -534,3 +547,19 @@ def test_the_call_uuid_wins_over_a_recent_collar_call_on_the_same_mobile(monkeyp
     assert asyncio.run(sarlaben_call("calving-uuid", "9000000001", "outbound")) is calving
     assert asyncio.run(sarlaben_call("another-uuid", "9000000001", "outbound")) is collar
     assert asyncio.run(sarlaben_call("another-uuid", None, "outbound")) is None
+
+
+def test_an_inbound_turn_looks_up_the_collar_call_once(monkeypatch):
+    looked = []
+
+    async def collar_call(session_id, mobile, call_type):
+        looked.append(("collar", mobile, call_type))
+
+    async def calving_call(session_id, mobile, call_type):
+        looked.append(("calving", mobile, call_type))
+
+    monkeypatch.setattr(voice_service.heat_alert_call, "context_for_call", collar_call)
+    monkeypatch.setattr(voice_service.calving_call, "context_for_call", calving_call)
+
+    assert asyncio.run(voice_service._sarlaben_call("a-session", "9000000001", "inbound")) is None
+    assert looked == [("collar", "9000000001", "inbound")]

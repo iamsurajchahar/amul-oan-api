@@ -22,6 +22,7 @@ booking as on the collar heat-alert call (app/services/heat_alert_call.py).
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -153,6 +154,12 @@ def _calving_date(value) -> date | None:
         return None
 
 
+def _barred_union(name) -> bool:
+    """GetCalvingAnimals gives a union's long name cut at 30 characters ("Kachchh District cooperative M"),
+    so each word of it is checked against the unions barred from AI booking, not the whole name."""
+    return any(is_ai_call_banned_union(word) for word in re.findall(r"[a-z]+", str(name or "").lower()))
+
+
 def candidates(records: list, today: date) -> list[Candidate]:
     """The listed animals worth a call, the most recent calving first.
 
@@ -162,7 +169,7 @@ def candidates(records: list, today: date) -> list[Candidate]:
     """
     found = []
     for record in records:
-        if not isinstance(record, dict) or is_ai_call_banned_union(record.get("unionName")):
+        if not isinstance(record, dict) or _barred_union(record.get("unionName")):
             continue
         society = str(record.get("societyCode") or "").strip()
         farmer = str(record.get("farmerCode") or "").strip()
